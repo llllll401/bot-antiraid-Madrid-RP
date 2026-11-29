@@ -9,7 +9,7 @@ Bot pour un seul serveur Discord : gestion des demandes d’absence et des sanct
 3. Inviter le bot avec le scope `bot` et les permissions nécessaires pour voir les salons, envoyer des messages, intégrer des liens, gérer les rôles de sanction et mentionner les rôles choisis (permission `Mention Everyone` si les rôles ne sont pas eux-mêmes mentionnables). Son rôle doit être au-dessus des trois rôles de sanction. Active **Server Members Intent** dans le Developer Portal pour vérifier les membres et synchroniser les rôles.
 4. Lancer `npm start`.
 
-Au démarrage, le bot enregistre ou met à jour uniquement la commande slash `/sanctions-auto-role` sur le serveur configuré sans supprimer les autres commandes slash, puis poste/récupère les panneaux et restaure les demandes en attente. Il n’utilise plus l’antiraid ni la whitelist.
+Au démarrage, le bot quitte tous les serveurs sauf celui dont l’ID est défini par `guildId`, et quitte aussi tout nouveau serveur non autorisé dès qu’il le rejoint. Il enregistre ou met à jour uniquement la commande slash `/sanctions-auto-role` sur le serveur configuré sans supprimer les autres commandes slash, puis poste/récupère les panneaux et restaure les demandes en attente. Il n’utilise plus l’antiraid ni la whitelist.
 
 ## Salons et sanctions dans `config.json`
 
