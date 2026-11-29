@@ -387,11 +387,19 @@ function revocableTiers(member) {
     state.sanctions.some(s => s.userId === member.id && s.type === type && s.status === 'active' && s.expiresAt > now)
   );
 }
+function activeSanctionFor(userId, type) {
+  return state.sanctions.filter(s => s.userId === userId && s.type === type && s.status === 'active' && s.expiresAt > Date.now())
+    .sort((a, b) => b.issuedAt - a.issuedAt)[0];
+}
 function revokeWizardComponents(w) {
   const userSelect = new UserSelectMenuBuilder().setCustomId('sanction:target').setPlaceholder('1. Choisir la personne').setMinValues(1).setMaxValues(1);
   if (w.targetUserId) userSelect.setDefaultUsers(w.targetUserId);
   const options = w.allowedTiers?.length
-    ? w.allowedTiers.map(type => new StringSelectMenuOptionBuilder().setLabel(tierNames[type]).setValue(type).setDefault(w.type === type))
+    ? w.allowedTiers.map(type => {
+      const sanction = activeSanctionFor(w.targetUserId, type);
+      const reason = safeText(sanction?.reason || 'Motif non renseigné', 100);
+      return new StringSelectMenuOptionBuilder().setLabel(tierNames[type]).setDescription(reason || 'Motif non renseigné').setValue(type).setDefault(w.type === type);
+    })
     : [new StringSelectMenuOptionBuilder().setLabel('Aucune sanction active').setValue('none')];
   const tierSelect = new StringSelectMenuBuilder().setCustomId('sanction:tier').setPlaceholder('2. Choisir la sanction à retirer').setMinValues(1).setMaxValues(1).addOptions(options);
   return [
@@ -662,11 +670,9 @@ function sanctionLogEmbed(sanction, mode = 'created') {
 }
 async function sendSanctionLog(sanction, mode) {
   const channel = await fetchTextChannel(config.sanctionLogChannelId);
-  const content = mode === 'created'
-    ? [`<@${sanction.userId}>`, ...(sanction.mentionRoleIds || []).map(id => `<@&${id}>`)].join(' ')
-    : undefined;
+  const content = [`<@${sanction.userId}>`, ...(mode === 'created' ? (sanction.mentionRoleIds || []).map(id => `<@&${id}>`) : [])].join(' ');
   await channel.send({ content, embeds: [sanctionLogEmbed(sanction, mode)], allowedMentions: {
-    parse: [], users: mode === 'created' ? [sanction.userId] : [], roles: mode === 'created' ? sanction.mentionRoleIds || [] : []
+    parse: [], users: [sanction.userId], roles: mode === 'created' ? sanction.mentionRoleIds || [] : []
   } });
 }
 let sanctionLogFlushRunning = false;
