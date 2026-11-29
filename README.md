@@ -9,12 +9,12 @@ Bot pour un seul serveur Discord : gestion des demandes d’absence et des sanct
 3. Inviter le bot avec le scope `bot` et les permissions nécessaires pour voir les salons, envoyer des messages, intégrer des liens, gérer les rôles de sanction et mentionner les rôles choisis (permission `Mention Everyone` si les rôles ne sont pas eux-mêmes mentionnables). Son rôle doit être au-dessus des trois rôles de sanction. Active **Server Members Intent** dans le Developer Portal pour vérifier les membres et synchroniser les rôles.
 4. Lancer `npm start`.
 
-Au démarrage, le bot enregistre ou met à jour uniquement la commande slash `/sanctions-auto-role` sur le serveur configuré sans supprimer les autres commandes slash, puis poste/récupère les panneaux et restaure les demandes en attente. Il n’utilise plus l’antiraid ni la whitelist.
+Au démarrage, le bot quitte tous les serveurs sauf celui dont l’ID est défini par `guildId`, et quitte aussi tout nouveau serveur non autorisé dès qu’il le rejoint. Il enregistre ou met à jour uniquement la commande slash `/sanctions-auto-role` sur le serveur configuré sans supprimer les autres commandes slash, puis poste/récupère les panneaux et restaure les demandes en attente. Il n’utilise plus l’antiraid ni la whitelist.
 
 ## Salons et sanctions dans `config.json`
 
 - `sanctionPanelChannelId` : salon du panneau persistant « Créer une sanction ».
-- `sanctionLogChannelId` : journal des sanctions et de leurs expirations. À la création d’une sanction, la personne sanctionnée et les rôles choisis sont réellement mentionnés/pingés au-dessus de l’embed.
+- `sanctionLogChannelId` : journal des sanctions et de leurs expirations. La personne sanctionnée est mentionnée/pingée au-dessus de l’embed à la création, au retrait manuel et à l’expiration automatique ; les rôles choisis sont également pingés à la création.
 - `sanctionRoles.warn1`, `sanctionRoles.warn2`, `sanctionRoles.suspension3Days` : IDs des trois rôles de sanction.
 - `sanctionDurationsDays` : durées configurables ; par défaut Warn 1 = 7 jours, Warn 2 = 7 jours après l’expiration du Warn 1 lié (son rôle est ajouté dès l’application), et mise à pied = 3 jours.
 

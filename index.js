@@ -265,7 +265,9 @@ async function openCancellationWizard(interaction) {
   const options = cancellableAbsences(interaction.user.id);
   if (!options.length) return interaction.reply({ content: 'Tu n’as aucune absence à venir ou en cours à retirer.', ephemeral: true });
   const w = { ownerId: interaction.user.id, absenceId: null, options };
-  const message = await interaction.reply({ content: 'Voici tes absences à venir ou en cours (ainsi que tes demandes en attente). Choisis celle que tu veux retirer.', components: cancellationComponents(w), ephemeral: true, fetchReply: true, allowedMentions: { parse: [] } });
+  const response = await interaction.reply({ content: 'Voici tes absences à venir ou en cours (ainsi que tes demandes en attente). Choisis celle que tu veux retirer.', components: cancellationComponents(w), ephemeral: true, withResponse: true, allowedMentions: { parse: [] } });
+  const message = response.resource?.message;
+  if (!message) throw new Error('Impossible de récupérer la réponse éphémère du formulaire de retrait d’absence.');
   cancellationWizardByMessage.set(message.id, w);
   const timer = setTimeout(() => cancellationWizardByMessage.delete(message.id), 15 * 60_000); timer.unref?.();
 }
@@ -387,11 +389,19 @@ function revocableTiers(member) {
     state.sanctions.some(s => s.userId === member.id && s.type === type && s.status === 'active' && s.expiresAt > now)
   );
 }
+function activeSanctionFor(userId, type) {
+  return state.sanctions.filter(s => s.userId === userId && s.type === type && s.status === 'active' && s.expiresAt > Date.now())
+    .sort((a, b) => b.issuedAt - a.issuedAt)[0];
+}
 function revokeWizardComponents(w) {
   const userSelect = new UserSelectMenuBuilder().setCustomId('sanction:target').setPlaceholder('1. Choisir la personne').setMinValues(1).setMaxValues(1);
   if (w.targetUserId) userSelect.setDefaultUsers(w.targetUserId);
   const options = w.allowedTiers?.length
-    ? w.allowedTiers.map(type => new StringSelectMenuOptionBuilder().setLabel(tierNames[type]).setValue(type).setDefault(w.type === type))
+    ? w.allowedTiers.map(type => {
+      const sanction = activeSanctionFor(w.targetUserId, type);
+      const reason = safeText(sanction?.reason || 'Motif non renseigné', 100);
+      return new StringSelectMenuOptionBuilder().setLabel(tierNames[type]).setDescription(reason || 'Motif non renseigné').setValue(type).setDefault(w.type === type);
+    })
     : [new StringSelectMenuOptionBuilder().setLabel('Aucune sanction active').setValue('none')];
   const tierSelect = new StringSelectMenuBuilder().setCustomId('sanction:tier').setPlaceholder('2. Choisir la sanction à retirer').setMinValues(1).setMaxValues(1).addOptions(options);
   return [
@@ -422,13 +432,17 @@ function workflowFrom(interaction) {
 }
 async function openSanctionWizard(interaction, quickSuspension = false) {
   const w = { kind: 'issue', ownerId: interaction.user.id, guildId, targetUserId: null, type: quickSuspension ? 'suspension3Days' : null, allowedTiers: [], quickSuspension, targetSelectionRevision: 0, mentionRoleIds: [] };
-  const message = await interaction.reply({ content: sanctionWorkflowDescription(w), components: wizardComponents(w), ephemeral: true, fetchReply: true, allowedMentions: { parse: [] } });
+  const response = await interaction.reply({ content: sanctionWorkflowDescription(w), components: wizardComponents(w), ephemeral: true, withResponse: true, allowedMentions: { parse: [] } });
+  const message = response.resource?.message;
+  if (!message) throw new Error('Impossible de récupérer la réponse éphémère du formulaire de sanction.');
   wizardByMessage.set(message.id, w);
   const timer = setTimeout(() => wizardByMessage.delete(message.id), 15 * 60_000); timer.unref?.();
 }
 async function openRevokeWizard(interaction) {
   const w = { kind: 'revoke', ownerId: interaction.user.id, guildId, targetUserId: null, type: null, allowedTiers: [] };
-  const message = await interaction.reply({ content: sanctionWorkflowDescription(w), components: revokeWizardComponents(w), ephemeral: true, fetchReply: true, allowedMentions: { parse: [] } });
+  const response = await interaction.reply({ content: sanctionWorkflowDescription(w), components: revokeWizardComponents(w), ephemeral: true, withResponse: true, allowedMentions: { parse: [] } });
+  const message = response.resource?.message;
+  if (!message) throw new Error('Impossible de récupérer la réponse éphémère du formulaire de retrait de sanction.');
   wizardByMessage.set(message.id, w);
   const timer = setTimeout(() => wizardByMessage.delete(message.id), 15 * 60_000); timer.unref?.();
 }
@@ -546,7 +560,9 @@ async function handleSanctionInteraction(interaction) {
     const reason = interaction.fields.getTextInputValue('reason').trim();
     if (!reason) { await interaction.reply({ content: 'Le motif ne peut pas être vide.', ephemeral: true }); return true; }
     w.reason = reason;
-    const message = await interaction.reply({ content: `${sanctionWorkflowDescription(w)}\n**Motif :** ${safeText(reason, 300)}\nChoisis jusqu’à cinq rôles à mentionner dans le journal, puis valide.`, components: sanctionMentionComponents(w), ephemeral: true, fetchReply: true, allowedMentions: { parse: [] } });
+    const response = await interaction.reply({ content: `${sanctionWorkflowDescription(w)}\n**Motif :** ${safeText(reason, 300)}\nChoisis jusqu’à cinq rôles à mentionner dans le journal, puis valide.`, components: sanctionMentionComponents(w), ephemeral: true, withResponse: true, allowedMentions: { parse: [] } });
+    const message = response.resource?.message;
+    if (!message) throw new Error('Impossible de récupérer la réponse éphémère du formulaire des rôles à mentionner.');
     wizardByMessage.set(message.id, w);
     const timer = setTimeout(() => wizardByMessage.delete(message.id), 15 * 60_000); timer.unref?.();
     return true;
@@ -662,11 +678,9 @@ function sanctionLogEmbed(sanction, mode = 'created') {
 }
 async function sendSanctionLog(sanction, mode) {
   const channel = await fetchTextChannel(config.sanctionLogChannelId);
-  const content = mode === 'created'
-    ? [`<@${sanction.userId}>`, ...(sanction.mentionRoleIds || []).map(id => `<@&${id}>`)].join(' ')
-    : undefined;
+  const content = [`<@${sanction.userId}>`, ...(mode === 'created' ? (sanction.mentionRoleIds || []).map(id => `<@&${id}>`) : [])].join(' ');
   await channel.send({ content, embeds: [sanctionLogEmbed(sanction, mode)], allowedMentions: {
-    parse: [], users: mode === 'created' ? [sanction.userId] : [], roles: mode === 'created' ? sanction.mentionRoleIds || [] : []
+    parse: [], users: [sanction.userId], roles: mode === 'created' ? sanction.mentionRoleIds || [] : []
   } });
 }
 let sanctionLogFlushRunning = false;
@@ -823,6 +837,17 @@ async function checkSanctionPanel() {
 async function checkRequestPanel() {
   await checkPersistentPanel(config.absenceRequestChannelId, 'requestPanelMessageId', { embeds: [createPanelEmbed()], components: [createPanelRow()] }, 'demandes d’absence');
 }
+const unauthorizedGuildLeavesInFlight = new Set();
+async function leaveUnauthorizedGuild(guild) {
+  if (!guild || guild.id === guildId || unauthorizedGuildLeavesInFlight.has(guild.id)) return;
+  unauthorizedGuildLeavesInFlight.add(guild.id);
+  try {
+    await guild.leave();
+    console.log(`Serveur Discord non autorisé quitté : ${guild.id}`);
+  } catch (error) { console.error(`Impossible de quitter le serveur Discord non autorisé ${guild.id} :`, error.message); }
+  finally { unauthorizedGuildLeavesInFlight.delete(guild.id); }
+}
+client.on('guildCreate', guild => { void leaveUnauthorizedGuild(guild); });
 async function handleAutoRoleCommand(interaction) {
   if (!interaction.isChatInputCommand() || interaction.commandName !== AUTO_ROLE_COMMAND_NAME) return false;
   if (interaction.user.id !== '1239641924407660604') {
@@ -856,6 +881,7 @@ async function handleAutoRoleCommand(interaction) {
   return true;
 }
 client.once('ready', async () => {
+  for (const guild of client.guilds.cache.values()) await leaveUnauthorizedGuild(guild);
   try { await ensureAutoRoleCommand(); console.log(`Commande /${AUTO_ROLE_COMMAND_NAME} enregistrée.`); }
   catch (error) { console.error('Enregistrement de la commande de remise automatique impossible :', error.message); }
   console.log(`Connecté en tant que ${client.user.tag} — serveur ${guildId}`);
