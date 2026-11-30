@@ -492,13 +492,15 @@ async function handleSanctionInteraction(interaction) {
       return true;
     }
     w.allowedTiers = eligibleTiers(member);
-    if (w.quickSuspension) w.allowedTiers = w.allowedTiers.filter(type => type === 'suspension3Days');
+    if (w.quickSuspension) {
+      const existingSuspension = activeFor(member.id, 'suspension3Days').sort((a, b) => a.expiresAt - b.expiresAt)[0];
+      w.allowedTiers = existingSuspension ? [] : ['suspension3Days'];
+    }
     w.type = w.allowedTiers[0] || null;
     w.notice = null;
     if (!w.type) {
       const existingSuspension = activeFor(member.id, 'suspension3Days').sort((a, b) => a.expiresAt - b.expiresAt)[0];
       if (existingSuspension) w.notice = `Une mise à pied est déjà active jusqu’au ${displayDate(existingSuspension.expiresAt)}. Les sanctions enregistrées font foi, même si un rôle n’est plus visible.`;
-      else if (w.quickSuspension) w.notice = 'Une mise à pied exige un Warn 1 et un Warn 2 actifs.';
       else w.notice = 'Aucune nouvelle sanction n’est disponible pour cette personne.';
     }
     await refreshWizard(interaction, w); return true;
@@ -641,8 +643,11 @@ async function applySanction(interaction, w, reason) {
   const guild = interaction.guild;
   if (state.sanctions.some(s => s.userId === w.targetUserId && s.status === 'active' && s.expiresAt <= Date.now())) await reconcileSanctions();
   const member = await guild.members.fetch({ user: w.targetUserId, force: true }).catch(() => null);
-  const allowed = eligibleTiers(member);
-  if (!member || !allowed.includes(w.type)) return interaction.editReply('Impossible : la personne ou les rôles requis ne sont plus présents.');
+  const activeSuspension = member ? activeFor(member.id, 'suspension3Days').length > 0 : false;
+  const allowed = w.quickSuspension
+    ? (activeSuspension ? [] : ['suspension3Days'])
+    : eligibleTiers(member);
+  if (!member || !allowed.includes(w.type)) return interaction.editReply('Impossible : la personne a déjà une mise à pied active ou ne remplit plus les conditions requises.');
   if (state.sanctions.some(s => s.userId === member.id && s.type === w.type && s.status === 'active' && !s.roleApplied)) {
     return interaction.editReply('Une sanction de ce niveau est déjà en cours d’application pour cette personne.');
   }
@@ -654,7 +659,7 @@ async function applySanction(interaction, w, reason) {
     parentWarn1Id = priorWarn1.id; expiresAt = priorWarn1.expiresAt + tierDurationMs('warn2');
   }
   if (w.type === 'suspension3Days') {
-    if (!activeFor(member.id, 'warn1').length || !activeFor(member.id, 'warn2').length) return interaction.editReply('La mise à pied exige Warn 1 et Warn 2 encore actifs.');
+    if (!w.quickSuspension && (!activeFor(member.id, 'warn1').length || !activeFor(member.id, 'warn2').length)) return interaction.editReply('Dans le parcours normal, la mise à pied exige Warn 1 et Warn 2 encore actifs.');
     expiresAt = Date.now() + tierDurationMs('suspension3Days');
   }
   const sanction = {
