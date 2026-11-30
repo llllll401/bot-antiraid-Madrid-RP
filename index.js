@@ -14,6 +14,10 @@ if (!/^\d{17,20}$/.test(config.guildId || '')) throw new Error('Renseignez un gu
 for (const field of ['absenceBoardChannelId', 'absenceRequestChannelId', 'absenceReviewChannelId', 'sanctionPanelChannelId', 'sanctionLogChannelId']) {
   if (!/^\d{17,20}$/.test(config[field] || '')) throw new Error(`Renseignez ${field} dans config.json`);
 }
+if (Boolean(config.salon_ping) !== Boolean(config.role_ping)) throw new Error('Renseignez à la fois salon_ping et role_ping dans config.json, ou laissez les deux vides.');
+for (const field of ['salon_ping', 'role_ping']) {
+  if (config[field] && !/^\d{17,20}$/.test(config[field])) throw new Error(`ID invalide pour ${field} dans config.json`);
+}
 for (const key of ['warn1', 'warn2', 'suspension3Days']) {
   if (!/^\d{17,20}$/.test(config.sanctionRoles?.[key] || '')) throw new Error(`Renseignez sanctionRoles.${key} dans config.json`);
 }
@@ -265,7 +269,9 @@ async function openCancellationWizard(interaction) {
   const options = cancellableAbsences(interaction.user.id);
   if (!options.length) return interaction.reply({ content: 'Tu n’as aucune absence à venir ou en cours à retirer.', ephemeral: true });
   const w = { ownerId: interaction.user.id, absenceId: null, options };
-  const message = await interaction.reply({ content: 'Voici tes absences à venir ou en cours (ainsi que tes demandes en attente). Choisis celle que tu veux retirer.', components: cancellationComponents(w), ephemeral: true, fetchReply: true, allowedMentions: { parse: [] } });
+  const response = await interaction.reply({ content: 'Voici tes absences à venir ou en cours (ainsi que tes demandes en attente). Choisis celle que tu veux retirer.', components: cancellationComponents(w), ephemeral: true, withResponse: true, allowedMentions: { parse: [] } });
+  const message = response.resource?.message;
+  if (!message) throw new Error('Impossible de récupérer la réponse éphémère du formulaire de retrait d’absence.');
   cancellationWizardByMessage.set(message.id, w);
   const timer = setTimeout(() => cancellationWizardByMessage.delete(message.id), 15 * 60_000); timer.unref?.();
 }
@@ -387,11 +393,19 @@ function revocableTiers(member) {
     state.sanctions.some(s => s.userId === member.id && s.type === type && s.status === 'active' && s.expiresAt > now)
   );
 }
+function activeSanctionFor(userId, type) {
+  return state.sanctions.filter(s => s.userId === userId && s.type === type && s.status === 'active' && s.expiresAt > Date.now())
+    .sort((a, b) => b.issuedAt - a.issuedAt)[0];
+}
 function revokeWizardComponents(w) {
   const userSelect = new UserSelectMenuBuilder().setCustomId('sanction:target').setPlaceholder('1. Choisir la personne').setMinValues(1).setMaxValues(1);
   if (w.targetUserId) userSelect.setDefaultUsers(w.targetUserId);
   const options = w.allowedTiers?.length
-    ? w.allowedTiers.map(type => new StringSelectMenuOptionBuilder().setLabel(tierNames[type]).setValue(type).setDefault(w.type === type))
+    ? w.allowedTiers.map(type => {
+      const sanction = activeSanctionFor(w.targetUserId, type);
+      const reason = safeText(sanction?.reason || 'Motif non renseigné', 100);
+      return new StringSelectMenuOptionBuilder().setLabel(tierNames[type]).setDescription(reason || 'Motif non renseigné').setValue(type).setDefault(w.type === type);
+    })
     : [new StringSelectMenuOptionBuilder().setLabel('Aucune sanction active').setValue('none')];
   const tierSelect = new StringSelectMenuBuilder().setCustomId('sanction:tier').setPlaceholder('2. Choisir la sanction à retirer').setMinValues(1).setMaxValues(1).addOptions(options);
   return [
@@ -422,13 +436,17 @@ function workflowFrom(interaction) {
 }
 async function openSanctionWizard(interaction, quickSuspension = false) {
   const w = { kind: 'issue', ownerId: interaction.user.id, guildId, targetUserId: null, type: quickSuspension ? 'suspension3Days' : null, allowedTiers: [], quickSuspension, targetSelectionRevision: 0, mentionRoleIds: [] };
-  const message = await interaction.reply({ content: sanctionWorkflowDescription(w), components: wizardComponents(w), ephemeral: true, fetchReply: true, allowedMentions: { parse: [] } });
+  const response = await interaction.reply({ content: sanctionWorkflowDescription(w), components: wizardComponents(w), ephemeral: true, withResponse: true, allowedMentions: { parse: [] } });
+  const message = response.resource?.message;
+  if (!message) throw new Error('Impossible de récupérer la réponse éphémère du formulaire de sanction.');
   wizardByMessage.set(message.id, w);
   const timer = setTimeout(() => wizardByMessage.delete(message.id), 15 * 60_000); timer.unref?.();
 }
 async function openRevokeWizard(interaction) {
   const w = { kind: 'revoke', ownerId: interaction.user.id, guildId, targetUserId: null, type: null, allowedTiers: [] };
-  const message = await interaction.reply({ content: sanctionWorkflowDescription(w), components: revokeWizardComponents(w), ephemeral: true, fetchReply: true, allowedMentions: { parse: [] } });
+  const response = await interaction.reply({ content: sanctionWorkflowDescription(w), components: revokeWizardComponents(w), ephemeral: true, withResponse: true, allowedMentions: { parse: [] } });
+  const message = response.resource?.message;
+  if (!message) throw new Error('Impossible de récupérer la réponse éphémère du formulaire de retrait de sanction.');
   wizardByMessage.set(message.id, w);
   const timer = setTimeout(() => wizardByMessage.delete(message.id), 15 * 60_000); timer.unref?.();
 }
@@ -546,7 +564,9 @@ async function handleSanctionInteraction(interaction) {
     const reason = interaction.fields.getTextInputValue('reason').trim();
     if (!reason) { await interaction.reply({ content: 'Le motif ne peut pas être vide.', ephemeral: true }); return true; }
     w.reason = reason;
-    const message = await interaction.reply({ content: `${sanctionWorkflowDescription(w)}\n**Motif :** ${safeText(reason, 300)}\nChoisis jusqu’à cinq rôles à mentionner dans le journal, puis valide.`, components: sanctionMentionComponents(w), ephemeral: true, fetchReply: true, allowedMentions: { parse: [] } });
+    const response = await interaction.reply({ content: `${sanctionWorkflowDescription(w)}\n**Motif :** ${safeText(reason, 300)}\nChoisis jusqu’à cinq rôles à mentionner dans le journal, puis valide.`, components: sanctionMentionComponents(w), ephemeral: true, withResponse: true, allowedMentions: { parse: [] } });
+    const message = response.resource?.message;
+    if (!message) throw new Error('Impossible de récupérer la réponse éphémère du formulaire des rôles à mentionner.');
     wizardByMessage.set(message.id, w);
     const timer = setTimeout(() => wizardByMessage.delete(message.id), 15 * 60_000); timer.unref?.();
     return true;
@@ -575,6 +595,10 @@ async function revokeSanction(interaction, member, type) {
     const rankTypes = ['warn1', 'warn2', 'suspension3Days'];
     for (const sanction of impacted) {
       if (sanction.type === type) {
+        if (sanction.type === 'suspension3Days') {
+          sanction.permissionNoticePending = config.salon_ping && config.role_ping && sanction.roleApplied ? 'restore' : null;
+          sanction.permissionNoticeRolesSynced = false;
+        }
         sanction.status = 'revoked';
         sanction.revokedBy = interaction.user.id;
         sanction.revokedAt = now;
@@ -584,6 +608,10 @@ async function revokeSanction(interaction, member, type) {
         if (!sanction.roleApplied) sanction.createdLogPending = false;
       } else {
         const previousType = sanction.type;
+        if (previousType === 'suspension3Days') {
+          sanction.permissionNoticePending = config.salon_ping && config.role_ping && sanction.roleApplied ? 'restore' : null;
+          sanction.permissionNoticeRolesSynced = false;
+        }
         sanction.type = rankTypes[sanctionRanks[previousType] - 2];
         sanction.typeBeforePromotion = previousType;
         sanction.promotedAt = now;
@@ -631,8 +659,10 @@ async function applySanction(interaction, w, reason) {
   }
   const sanction = {
     id: randomUUID(), userId: member.id, moderatorId: interaction.user.id, type: w.type, reason,
+    targetUsername: member.user.username, targetDisplayName: member.displayName,
     mentionRoleIds: w.mentionRoleIds.slice(0, 5), issuedAt: Date.now(), expiresAt, status: 'active',
-    parentWarn1Id, roleApplied: false, createdLogPending: true, expiryLogPending: false
+    parentWarn1Id, roleApplied: false, createdLogPending: true, expiryLogPending: false,
+    permissionNoticePending: w.type === 'suspension3Days' && config.salon_ping && config.role_ping ? 'remove' : null
   };
   state.sanctions.push(sanction);
   try { saveState(); }
@@ -662,12 +692,21 @@ function sanctionLogEmbed(sanction, mode = 'created') {
 }
 async function sendSanctionLog(sanction, mode) {
   const channel = await fetchTextChannel(config.sanctionLogChannelId);
-  const content = mode === 'created'
-    ? [`<@${sanction.userId}>`, ...(sanction.mentionRoleIds || []).map(id => `<@&${id}>`)].join(' ')
-    : undefined;
+  const content = [`<@${sanction.userId}>`, ...(mode === 'created' ? (sanction.mentionRoleIds || []).map(id => `<@&${id}>`) : [])].join(' ');
   await channel.send({ content, embeds: [sanctionLogEmbed(sanction, mode)], allowedMentions: {
-    parse: [], users: mode === 'created' ? [sanction.userId] : [], roles: mode === 'created' ? sanction.mentionRoleIds || [] : []
+    parse: [], users: [sanction.userId], roles: mode === 'created' ? sanction.mentionRoleIds || [] : []
   } });
+}
+async function sendSuspensionPermissionNotice(sanction, action) {
+  if (!config.salon_ping || !config.role_ping) return;
+  const channel = await fetchTextChannel(config.salon_ping);
+  const guild = client.guilds.cache.get(guildId);
+  const member = await guild?.members.fetch({ user: sanction.userId, force: true }).catch(() => null);
+  const displayName = safeText(member?.displayName || sanction.targetDisplayName || 'Nom indisponible', 100);
+  const username = safeText(member?.user?.username || sanction.targetUsername || sanction.userId, 100);
+  const instruction = action === 'remove' ? 'retirer' : 'remettre';
+  const content = `<@&${config.role_ping}> Merci de ${instruction} les permissions de <@${sanction.userId}> — **${displayName}** (@${username}).`;
+  await channel.send({ content, allowedMentions: { parse: [], roles: [config.role_ping], users: [sanction.userId] } });
 }
 let sanctionLogFlushRunning = false;
 async function flushSanctionLogs() {
@@ -687,9 +726,15 @@ async function flushSanctionLogs() {
       try { await sendSanctionLog(sanction, 'revoked'); sanction.revocationLogPending = false; saveState(); }
       catch (error) { console.error(`Journal de retrait ${sanction.id} indisponible (réessai automatique):`, error.message); }
     }
+    if (sanction.permissionNoticePending && config.salon_ping && config.role_ping &&
+        (sanction.permissionNoticePending === 'remove' ? sanction.roleApplied : sanction.permissionNoticeRolesSynced)) {
+      const pendingAction = sanction.permissionNoticePending;
+      try { await sendSuspensionPermissionNotice(sanction, pendingAction); sanction.permissionNoticePending = null; saveState(); }
+      catch (error) { sanction.permissionNoticePending = pendingAction; console.error(`Notification de permissions pour ${sanction.id} indisponible (réessai automatique):`, error.message); }
+    }
   }
   const before = state.sanctions.length;
-  state.sanctions = state.sanctions.filter(s => !(['expired', 'cleared'].includes(s.status) && !s.expiryLogPending));
+  state.sanctions = state.sanctions.filter(s => !(['expired', 'cleared'].includes(s.status) && !s.expiryLogPending && !s.permissionNoticePending));
   if (state.sanctions.length !== before) saveState();
   } finally { sanctionLogFlushRunning = false; }
 }
@@ -717,6 +762,8 @@ async function reconcileSanctionsPass() {
       const pending = suspensions.filter(s => s.expiresAt <= now);
       if (pending.length === suspensions.length) {
         for (const suspension of pending) {
+          suspension.permissionNoticePending = config.salon_ping && config.role_ping && suspension.roleApplied ? 'restore' : null;
+          suspension.permissionNoticeRolesSynced = false;
           suspension.status = 'expired'; suspension.expiryLogPending = true; suspension.expiryRolesSynced = false;
           if (!suspension.roleApplied) suspension.createdLogPending = false;
         }
@@ -760,6 +807,9 @@ async function reconcileSanctionsPass() {
       for (const sanction of state.sanctions.filter(s => s.userId === userId && s.revocationLogPending && !s.removalRolesSynced)) {
         sanction.removalRolesSynced = true; changed = true;
       }
+      for (const sanction of state.sanctions.filter(s => s.userId === userId && s.permissionNoticePending === 'restore' && !s.permissionNoticeRolesSynced)) {
+        sanction.permissionNoticeRolesSynced = true; changed = true;
+      }
       continue;
     }
     const active = state.sanctions.filter(s => s.userId === userId && s.status === 'active');
@@ -787,6 +837,9 @@ async function reconcileSanctionsPass() {
       }
       for (const sanction of state.sanctions.filter(s => s.userId === userId && s.revocationLogPending && !s.removalRolesSynced)) {
         sanction.removalRolesSynced = true; changed = true;
+      }
+      for (const sanction of state.sanctions.filter(s => s.userId === userId && s.permissionNoticePending === 'restore' && !s.permissionNoticeRolesSynced)) {
+        sanction.permissionNoticeRolesSynced = true; changed = true;
       }
     }
     for (const sanction of active) {
@@ -823,6 +876,17 @@ async function checkSanctionPanel() {
 async function checkRequestPanel() {
   await checkPersistentPanel(config.absenceRequestChannelId, 'requestPanelMessageId', { embeds: [createPanelEmbed()], components: [createPanelRow()] }, 'demandes d’absence');
 }
+const unauthorizedGuildLeavesInFlight = new Set();
+async function leaveUnauthorizedGuild(guild) {
+  if (!guild || guild.id === guildId || unauthorizedGuildLeavesInFlight.has(guild.id)) return;
+  unauthorizedGuildLeavesInFlight.add(guild.id);
+  try {
+    await guild.leave();
+    console.log(`Serveur Discord non autorisé quitté : ${guild.id}`);
+  } catch (error) { console.error(`Impossible de quitter le serveur Discord non autorisé ${guild.id} :`, error.message); }
+  finally { unauthorizedGuildLeavesInFlight.delete(guild.id); }
+}
+client.on('guildCreate', guild => { void leaveUnauthorizedGuild(guild); });
 async function handleAutoRoleCommand(interaction) {
   if (!interaction.isChatInputCommand() || interaction.commandName !== AUTO_ROLE_COMMAND_NAME) return false;
   if (interaction.user.id !== '1239641924407660604') {
@@ -856,6 +920,8 @@ async function handleAutoRoleCommand(interaction) {
   return true;
 }
 client.once('ready', async () => {
+  if (!config.salon_ping || !config.role_ping) console.warn('Notifications de retrait/rétablissement des permissions désactivées : renseignez salon_ping et role_ping dans config.json.');
+  for (const guild of client.guilds.cache.values()) await leaveUnauthorizedGuild(guild);
   try { await ensureAutoRoleCommand(); console.log(`Commande /${AUTO_ROLE_COMMAND_NAME} enregistrée.`); }
   catch (error) { console.error('Enregistrement de la commande de remise automatique impossible :', error.message); }
   console.log(`Connecté en tant que ${client.user.tag} — serveur ${guildId}`);
