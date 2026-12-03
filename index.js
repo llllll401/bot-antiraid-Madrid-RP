@@ -362,14 +362,15 @@ const tierDurationMs = type => sanctionDurations[type] * DAY_MS;
 const activeFor = (userId, type, now = Date.now()) => state.sanctions.filter(s => s.userId === userId && s.type === type && s.status === 'active' && s.expiresAt > now);
 function sanctionPanelEmbed() {
   return new EmbedBuilder().setColor(0xc0392b).setTitle('Panneau des sanctions')
-    .setDescription('Utilise **Créer une sanction** pour attribuer une sanction, ou **Enlever une sanction** pour retirer un niveau. Les sanctions suivantes descendent d’un rang en conservant leur motif. Les retraits sont consignés dans le journal.')
+    .setDescription('Utilise **Créer une sanction** pour attribuer une sanction, **Enlever une sanction** pour retirer un niveau, ou **Modifier le motif** pour corriger la raison d’une sanction active. Les actions sont consignées dans le journal.')
     .setFooter({ text: 'Les rôles de sanction expirent automatiquement, y compris après un redémarrage.' });
 }
 function sanctionPanelRow() {
   return new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId('sanction:open').setLabel('Créer une sanction').setStyle(ButtonStyle.Danger),
     new ButtonBuilder().setCustomId('sanction:open-suspension').setLabel('Mise à pied 3 jours').setStyle(ButtonStyle.Danger),
-    new ButtonBuilder().setCustomId('sanction:remove').setLabel('Enlever une sanction').setStyle(ButtonStyle.Secondary)
+    new ButtonBuilder().setCustomId('sanction:remove').setLabel('Enlever une sanction').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId('sanction:edit-reason').setLabel('Modifier le motif').setStyle(ButtonStyle.Secondary)
   );
 }
 function sanctionWorkflowDescription(w) {
@@ -422,6 +423,26 @@ function wizardComponents(w) {
     new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('sanction:continue').setLabel('Continuer vers le motif').setStyle(ButtonStyle.Primary).setDisabled(!w.targetUserId || !w.type))
   ];
 }
+function activeSanctionsForUser(userId) {
+  const now = Date.now();
+  return state.sanctions.filter(s => s.userId === userId && s.status === 'active' && s.expiresAt > now)
+    .sort((a, b) => a.issuedAt - b.issuedAt);
+}
+function reasonEditComponents(w) {
+  const userSelect = new UserSelectMenuBuilder().setCustomId('sanction:target').setPlaceholder('1. Choisir la personne').setMinValues(1).setMaxValues(1);
+  if (w.targetUserId) userSelect.setDefaultUsers(w.targetUserId);
+  const sanctions = (w.sanctions || []).slice(0, 25);
+  const options = sanctions.length ? sanctions.map(s => new StringSelectMenuOptionBuilder()
+    .setLabel(`${tierNames[s.type]} — ${displayDate(s.issuedAt)}`.slice(0, 100))
+    .setDescription(safeText(s.reason || 'Motif non renseigné', 100))
+    .setValue(s.id).setDefault(w.sanctionId === s.id))
+    : [new StringSelectMenuOptionBuilder().setLabel(w.targetUserId ? 'Aucune sanction active' : 'Choisis d’abord une personne').setValue('none')];
+  return [
+    new ActionRowBuilder().addComponents(userSelect),
+    new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId('sanction:reason-edit-select').setPlaceholder('2. Choisir une sanction').setMinValues(1).setMaxValues(1).addOptions(options)),
+    new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('sanction:reason-edit-continue').setLabel('Modifier le motif').setStyle(ButtonStyle.Primary).setDisabled(!w.targetUserId || !w.sanctionId))
+  ];
+}
 function sanctionMentionComponents(w) {
   const roles = new RoleSelectMenuBuilder().setCustomId('sanction:mentions').setPlaceholder('Sélectionner jusqu’à 5 rôles à mentionner').setMinValues(0).setMaxValues(5);
   if (w.mentionRoleIds.length) roles.setDefaultRoles(w.mentionRoleIds);
@@ -450,6 +471,14 @@ async function openRevokeWizard(interaction) {
   wizardByMessage.set(message.id, w);
   const timer = setTimeout(() => wizardByMessage.delete(message.id), 15 * 60_000); timer.unref?.();
 }
+async function openReasonEditWizard(interaction) {
+  const w = { kind: 'reason-edit', ownerId: interaction.user.id, guildId, targetUserId: null, sanctions: [], sanctionId: null, targetSelectionRevision: 0 };
+  const response = await interaction.reply({ content: '**Modifier le motif d’une sanction**\nChoisis la personne concernée, puis sélectionne une de ses sanctions actives.', components: reasonEditComponents(w), ephemeral: true, withResponse: true, allowedMentions: { parse: [] } });
+  const message = response.resource?.message;
+  if (!message) throw new Error('Impossible de récupérer la réponse éphémère de modification du motif.');
+  wizardByMessage.set(message.id, w);
+  const timer = setTimeout(() => wizardByMessage.delete(message.id), 15 * 60_000); timer.unref?.();
+}
 async function refreshWizard(interaction, w) {
   const content = `${sanctionWorkflowDescription(w)}${w.notice ? `\n⚠️ ${w.notice}` : ''}${w.reason ? `\n**Motif :** ${safeText(w.reason, 300)}` : ''}`;
   const payload = { content, components: w.reason ? sanctionMentionComponents(w) : wizardComponents(w), allowedMentions: { parse: [] } };
@@ -474,6 +503,12 @@ async function handleSanctionInteraction(interaction) {
     }
     await openRevokeWizard(interaction); return true;
   }
+  if (interaction.isButton() && interaction.customId === 'sanction:edit-reason') {
+    if (interaction.guildId !== guildId || interaction.channelId !== config.sanctionPanelChannelId) {
+      await interaction.reply({ content: 'Utilise le panneau du salon de sanctions configuré.', ephemeral: true }); return true;
+    }
+    await openReasonEditWizard(interaction); return true;
+  }
   if (interaction.isUserSelectMenu() && interaction.customId === 'sanction:target') {
     const w = workflowFrom(interaction); if (!w) { await interaction.reply({ content: 'Ce formulaire a expiré ou ne t’appartient pas.', ephemeral: true }); return true; }
     await interaction.deferUpdate();
@@ -484,6 +519,13 @@ async function handleSanctionInteraction(interaction) {
     if (revision !== w.targetSelectionRevision) return true;
     if (!member) { await interaction.editReply({ content: 'Cette personne n’est plus membre du serveur.', components: w.kind === 'revoke' ? revokeWizardComponents(w) : wizardComponents(w) }); return true; }
     w.targetUserId = member.id;
+    if (w.kind === 'reason-edit') {
+      w.sanctions = activeSanctionsForUser(member.id);
+      if (!w.sanctions.some(s => s.id === w.sanctionId)) w.sanctionId = null;
+      const note = w.sanctions.length ? 'Choisis la sanction dont tu veux modifier le motif.' : 'Cette personne n’a aucune sanction active à modifier.';
+      await interaction.editReply({ content: `**Personne :** <@${member.id}>\n${note}`, components: reasonEditComponents(w), allowedMentions: { parse: [] } });
+      return true;
+    }
     if (w.kind === 'revoke') {
       w.allowedTiers = revocableTiers(member);
       if (!w.allowedTiers.includes(w.type)) w.type = null;
@@ -504,6 +546,28 @@ async function handleSanctionInteraction(interaction) {
       else w.notice = 'Aucune nouvelle sanction n’est disponible pour cette personne.';
     }
     await refreshWizard(interaction, w); return true;
+  }
+  if (interaction.isStringSelectMenu() && interaction.customId === 'sanction:reason-edit-select') {
+    const w = workflowFrom(interaction);
+    if (!w || w.kind !== 'reason-edit') { await interaction.reply({ content: 'Ce formulaire a expiré ou ne t’appartient pas.', ephemeral: true }); return true; }
+    const sanction = activeSanctionsForUser(w.targetUserId).find(s => s.id === interaction.values[0]);
+    if (!sanction) { await interaction.update({ content: 'Cette sanction n’est plus active. Choisis de nouveau la personne.', components: reasonEditComponents({ ...w, targetUserId: null, sanctions: [], sanctionId: null }) }); wizardByMessage.set(interaction.message.id, { ...w, targetUserId: null, sanctions: [], sanctionId: null }); return true; }
+    w.sanctions = activeSanctionsForUser(w.targetUserId);
+    w.sanctionId = sanction.id;
+    await interaction.update({ content: `**Personne :** <@${w.targetUserId}>\\n**Sanction :** ${tierNames[sanction.type]}\\n**Motif actuel :** ${safeText(sanction.reason, 800)}\\nConfirme pour saisir un nouveau motif.`, components: reasonEditComponents(w), allowedMentions: { parse: [] } });
+    return true;
+  }
+  if (interaction.isButton() && interaction.customId === 'sanction:reason-edit-continue') {
+    const w = workflowFrom(interaction);
+    const sanction = w?.kind === 'reason-edit' ? activeSanctionsForUser(w.targetUserId).find(s => s.id === w.sanctionId) : null;
+    if (!w || !sanction) { await interaction.reply({ content: 'Cette sanction n’est plus active. Recommence le parcours.', ephemeral: true }); return true; }
+    const nonce = randomUUID();
+    wizardByNonce.set(nonce, { ...w, oldReason: sanction.reason, sanctionId: sanction.id });
+    wizardByMessage.delete(interaction.message.id);
+    const modal = new ModalBuilder().setCustomId(`sanction:edit-reason:${nonce}`).setTitle('Modifier le motif').addComponents(
+      new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('reason').setLabel('Nouveau motif détaillé').setStyle(TextInputStyle.Paragraph).setMaxLength(800).setRequired(true).setValue(sanction.reason.slice(0, 800)))
+    );
+    await interaction.showModal(modal); return true;
   }
   if (interaction.isStringSelectMenu() && interaction.customId === 'sanction:tier') {
     const w = workflowFrom(interaction); if (!w) { await interaction.reply({ content: 'Ce formulaire a expiré ou ne t’appartient pas.', ephemeral: true }); return true; }
@@ -556,6 +620,35 @@ async function handleSanctionInteraction(interaction) {
     const nonce = randomUUID(); wizardByNonce.set(nonce, w); wizardByMessage.delete(interaction.message.id);
     const timer = setTimeout(() => wizardByNonce.delete(nonce), 15 * 60_000); timer.unref?.();
     await interaction.showModal(createSanctionReasonModal(nonce)); return true;
+  }
+  if (interaction.isModalSubmit() && interaction.customId.startsWith('sanction:edit-reason:')) {
+    const nonce = interaction.customId.slice('sanction:edit-reason:'.length);
+    const w = wizardByNonce.get(nonce);
+    if (!w || w.kind !== 'reason-edit' || w.ownerId !== interaction.user.id || interaction.guildId !== guildId || interaction.channelId !== config.sanctionPanelChannelId) {
+      await interaction.reply({ content: 'Ce formulaire a expiré ou ne t’appartient pas.', ephemeral: true }); return true;
+    }
+    const sanction = activeSanctionsForUser(w.targetUserId).find(s => s.id === w.sanctionId);
+    const newReason = interaction.fields.getTextInputValue('reason').trim();
+    if (!sanction) { wizardByNonce.delete(nonce); await interaction.reply({ content: 'Cette sanction n’est plus active ; son motif n’a pas été modifié.', ephemeral: true }); return true; }
+    if (!newReason) { await interaction.reply({ content: 'Le nouveau motif ne peut pas être vide.', ephemeral: true }); return true; }
+    if (newReason === sanction.reason) { wizardByNonce.delete(nonce); await interaction.reply({ content: 'Le motif est identique à l’actuel ; aucune modification effectuée.', ephemeral: true }); return true; }
+    await interaction.deferReply({ ephemeral: true });
+    const previous = { reason: sanction.reason, previousReason: sanction.previousReason, reasonChangedAt: sanction.reasonChangedAt, reasonChangedBy: sanction.reasonChangedBy, reasonChangeLogPending: sanction.reasonChangeLogPending };
+    sanction.previousReason = sanction.reason;
+    sanction.reason = newReason;
+    sanction.reasonChangedAt = Date.now();
+    sanction.reasonChangedBy = interaction.user.id;
+    sanction.reasonChangeLogPending = true;
+    try { saveState(); }
+    catch (error) {
+      Object.assign(sanction, previous);
+      console.error('Sauvegarde du nouveau motif impossible :', error);
+      await interaction.editReply('Le nouveau motif n’a pas pu être enregistré. Aucune modification effectuée.'); return true;
+    }
+    wizardByNonce.delete(nonce);
+    await flushSanctionLogs();
+    await interaction.editReply('Le motif a été modifié et un message a été envoyé au salon des logs.');
+    return true;
   }
   if (interaction.isModalSubmit() && interaction.customId.startsWith('sanction:reason:')) {
     const nonce = interaction.customId.slice('sanction:reason:'.length); const w = wizardByNonce.get(nonce);
@@ -684,15 +777,16 @@ async function applySanction(interaction, w, reason) {
   return interaction.editReply(`${tierNames[w.type]} appliqué à <@${member.id}> jusqu’au ${displayDate(expiresAt)}.`);
 }
 function sanctionLogEmbed(sanction, mode = 'created') {
-  const expired = mode === 'expired', cleared = mode === 'cleared', revoked = mode === 'revoked';
-  const title = expired ? `Sanction expirée — ${tierNames[sanction.type]}` : cleared ? 'Sanction retirée — fin de mise à pied' : revoked ? `Sanction retirée — ${tierNames[sanction.type]}` : `Sanction appliquée — ${tierNames[sanction.type]}`;
-  const eventTime = expired ? sanction.expiresAt : cleared ? (sanction.clearedAt || Date.now()) : revoked ? (sanction.revokedAt || Date.now()) : sanction.issuedAt;
-  const dateLabel = expired ? 'Expirée le' : cleared || revoked ? 'Retirée le' : 'Expire le';
-  const staffId = revoked ? sanction.revokedBy : sanction.moderatorId;
-  const staffLabel = revoked ? 'Retrait effectué par' : 'Membre du staff';
+  const expired = mode === 'expired', cleared = mode === 'cleared', revoked = mode === 'revoked', reasonChanged = mode === 'reason_changed';
+  const title = reasonChanged ? `Motif modifié — ${tierNames[sanction.type]}` : expired ? `Sanction expirée — ${tierNames[sanction.type]}` : cleared ? 'Sanction retirée — fin de mise à pied' : revoked ? `Sanction retirée — ${tierNames[sanction.type]}` : `Sanction appliquée — ${tierNames[sanction.type]}`;
+  const eventTime = reasonChanged ? (sanction.reasonChangedAt || Date.now()) : expired ? sanction.expiresAt : cleared ? (sanction.clearedAt || Date.now()) : revoked ? (sanction.revokedAt || Date.now()) : sanction.issuedAt;
+  const dateLabel = reasonChanged ? 'Motif modifié le' : expired ? 'Expirée le' : cleared || revoked ? 'Retirée le' : 'Expire le';
+  const staffId = reasonChanged ? sanction.reasonChangedBy : revoked ? sanction.revokedBy : sanction.moderatorId;
+  const staffLabel = reasonChanged ? 'Motif modifié par' : revoked ? 'Retrait effectué par' : 'Membre du staff';
+  const reasonChangeDetails = reasonChanged ? `\n**Ancien motif :** ${safeText(sanction.previousReason, 800)}\n**Nouveau motif :** ${safeText(sanction.reason, 800)}` : '';
   const cascade = revoked ? `\n**Action :** retrait de ${tierNames[sanction.revocationCascadeFrom] || 'la sanction'} ; les sanctions supérieures actives ont été rétrogradées d’un rang en conservant leur motif.` : '';
   return new EmbedBuilder().setColor(expired || cleared || revoked ? 0x95a5a6 : 0xe74c3c).setTitle(title)
-    .setDescription(`**Personne :** <@${sanction.userId}>\n**${staffLabel} :** <@${staffId}>\n**Motif :** ${safeText(sanction.reason, 800)}\n**${dateLabel} :** ${displayDate(expired || cleared || revoked ? eventTime : sanction.expiresAt)}${sanction.type === 'suspension3Days' && (expired || cleared) ? '\nLes rôles Warn 1 et Warn 2 ont aussi été retirés.' : ''}${expired && sanction.promotedSanctionId ? '\nLe Warn 1 a expiré ; le Warn 2 suivant devient Warn 1 et son compte à rebours commence maintenant.' : ''}${cascade}`)
+    .setDescription(`**Personne :** <@${sanction.userId}>\n**${staffLabel} :** <@${staffId}>${reasonChanged ? reasonChangeDetails : `\n**Motif :** ${safeText(sanction.reason, 800)}`}\n**${dateLabel} :** ${displayDate(expired || cleared || revoked || reasonChanged ? eventTime : sanction.expiresAt)}${sanction.type === 'suspension3Days' && (expired || cleared) ? '\nLes rôles Warn 1 et Warn 2 ont aussi été retirés.' : ''}${expired && sanction.promotedSanctionId ? '\nLe Warn 1 a expiré ; le Warn 2 suivant devient Warn 1 et son compte à rebours commence maintenant.' : ''}${cascade}`)
     .setFooter({ text: `Sanction ${sanction.id}` }).setTimestamp(eventTime);
 }
 async function sendSanctionLog(sanction, mode) {
@@ -730,6 +824,10 @@ async function flushSanctionLogs() {
     if (sanction.revocationLogPending && sanction.removalRolesSynced) {
       try { await sendSanctionLog(sanction, 'revoked'); sanction.revocationLogPending = false; saveState(); }
       catch (error) { console.error(`Journal de retrait ${sanction.id} indisponible (réessai automatique):`, error.message); }
+    }
+    if (sanction.reasonChangeLogPending) {
+      try { await sendSanctionLog(sanction, 'reason_changed'); sanction.reasonChangeLogPending = false; saveState(); }
+      catch (error) { console.error(`Journal de modification du motif ${sanction.id} indisponible (réessai automatique):`, error.message); }
     }
     if (sanction.permissionNoticePending && config.salon_ping && config.role_ping &&
         (sanction.permissionNoticePending === 'remove' ? sanction.roleApplied : sanction.permissionNoticeRolesSynced)) {
