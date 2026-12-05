@@ -404,7 +404,7 @@ const tierDurationMs = type => sanctionDurations[type] * DAY_MS;
 const activeFor = (userId, type, now = Date.now()) => state.sanctions.filter(s => s.userId === userId && s.type === type && s.status === 'active' && s.expiresAt > now);
 function sanctionPanelEmbed() {
   return new EmbedBuilder().setColor(0xc0392b).setTitle('Panneau des sanctions')
-    .setDescription('Utilise **Créer une sanction** pour attribuer une sanction, **Enlever une sanction** pour retirer un niveau, ou **Modifier le motif** pour corriger la raison d’une sanction active. Les actions sont consignées dans le journal.')
+    .setDescription('Utilise **Créer une sanction** pour attribuer une sanction, **Enlever une sanction** pour retirer un niveau, **Modifier le motif** pour corriger une raison, ou **Voir les sanctions** pour consulter les motifs et détails. Les actions sont consignées dans le journal.')
     .setFooter({ text: 'Les rôles de sanction expirent automatiquement, y compris après un redémarrage.' });
 }
 function sanctionPanelRow() {
@@ -412,7 +412,8 @@ function sanctionPanelRow() {
     new ButtonBuilder().setCustomId('sanction:open').setLabel('Créer une sanction').setStyle(ButtonStyle.Danger),
     new ButtonBuilder().setCustomId('sanction:open-suspension').setLabel('Mise à pied 3 jours').setStyle(ButtonStyle.Danger),
     new ButtonBuilder().setCustomId('sanction:remove').setLabel('Enlever une sanction').setStyle(ButtonStyle.Secondary),
-    new ButtonBuilder().setCustomId('sanction:edit-reason').setLabel('Modifier le motif').setStyle(ButtonStyle.Secondary)
+    new ButtonBuilder().setCustomId('sanction:edit-reason').setLabel('Modifier le motif').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId('sanction:view').setLabel('Voir les sanctions').setStyle(ButtonStyle.Secondary)
   );
 }
 function sanctionWorkflowDescription(w) {
@@ -470,6 +471,68 @@ function activeSanctionsForUser(userId) {
   return state.sanctions.filter(s => s.userId === userId && s.status === 'active' && s.expiresAt > now)
     .sort((a, b) => a.issuedAt - b.issuedAt);
 }
+function sanctionsByStatusForUser(userId, status) {
+  const now = Date.now();
+  return state.sanctions.filter(s => s.userId === userId && (status === 'active'
+    ? s.status === 'active' && s.expiresAt > now
+    : s.status === 'revoked'))
+    .sort((a, b) => b.issuedAt - a.issuedAt);
+}
+function sanctionHistoryComponents(w) {
+  const userSelect = new UserSelectMenuBuilder().setCustomId('sanction:target').setPlaceholder('1. Choisir la personne').setMinValues(1).setMaxValues(1);
+  if (w.targetUserId) userSelect.setDefaultUsers(w.targetUserId);
+  const makeOptions = (sanctions, page, selectedId) => {
+    const pageCount = Math.max(1, Math.ceil(sanctions.length / 25));
+    const visible = sanctions.slice(page * 25, (page + 1) * 25);
+    return visible.length ? visible.map(s => new StringSelectMenuOptionBuilder()
+      .setLabel(`${tierNames[s.type]} — ${displayDate(s.issuedAt)}`.slice(0, 100))
+      .setDescription(safeText(s.reason || 'Motif non renseigné', 100))
+      .setValue(s.id).setDefault(s.id === selectedId))
+      : [new StringSelectMenuOptionBuilder().setLabel('Aucune sanction').setValue('none')];
+  };
+  const makePager = (kind, sanctions, page) => {
+    const pageCount = Math.max(1, Math.ceil(sanctions.length / 25));
+    return new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(`sanction:history-page:${kind}:prev`).setLabel('Précédent').setStyle(ButtonStyle.Secondary).setDisabled(page <= 0),
+      new ButtonBuilder().setCustomId(`sanction:history-page:${kind}:next`).setLabel('Suivant').setStyle(ButtonStyle.Secondary).setDisabled(page >= pageCount - 1),
+      new ButtonBuilder().setCustomId(`sanction:history-page:${kind}:label`).setLabel(`Page ${page + 1}/${pageCount}`).setStyle(ButtonStyle.Secondary).setDisabled(true)
+    );
+  };
+  const active = w.activeSanctions || [], revoked = w.revokedSanctions || [];
+  const activePage = Math.min(w.activePage || 0, Math.max(0, Math.ceil(active.length / 25) - 1));
+  const revokedPage = Math.min(w.revokedPage || 0, Math.max(0, Math.ceil(revoked.length / 25) - 1));
+  w.activePage = activePage; w.revokedPage = revokedPage;
+  return [
+    new ActionRowBuilder().addComponents(userSelect),
+    new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId('sanction:history-active').setPlaceholder('Sanctions actives — choisir pour les détails').setMinValues(1).setMaxValues(1).addOptions(makeOptions(active, activePage, w.selectedActiveId))),
+    makePager('active', active, activePage),
+    new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId('sanction:history-revoked').setPlaceholder('Sanctions révoquées — choisir pour les détails').setMinValues(1).setMaxValues(1).addOptions(makeOptions(revoked, revokedPage, w.selectedRevokedId))),
+    makePager('revoked', revoked, revokedPage)
+  ];
+}
+function sanctionHistoryDetailEmbed(sanction) {
+  const active = sanction.status === 'active' && sanction.expiresAt > Date.now();
+  const statusLabel = active ? 'Active' : 'Révoquée manuellement';
+  const fields = [
+    { name: 'Personne', value: `<@${sanction.userId}> (ID ${sanction.userId})`, inline: false },
+    { name: 'État', value: statusLabel, inline: true },
+    { name: 'Motif actuel', value: safeText(sanction.reason || 'Motif non renseigné', 1000), inline: false },
+    { name: 'Appliquée le', value: displayDate(sanction.issuedAt), inline: true },
+    { name: 'Expire le', value: displayDate(sanction.expiresAt), inline: true },
+    { name: 'Appliquée par', value: `<@${sanction.moderatorId}> (ID ${sanction.moderatorId})`, inline: false }
+  ];
+  if (sanction.previousReason) fields.push({ name: 'Ancien motif', value: safeText(sanction.previousReason, 1000), inline: false });
+  if (sanction.reasonChangedAt) fields.push({ name: 'Motif modifié le / par', value: `${displayDate(sanction.reasonChangedAt)} — <@${sanction.reasonChangedBy}> (ID ${sanction.reasonChangedBy})`, inline: false });
+  if (sanction.status === 'revoked') {
+    fields.push({ name: 'Révoquée le', value: displayDate(sanction.revokedAt || sanction.issuedAt), inline: true });
+    if (sanction.revokedBy) fields.push({ name: 'Révoquée par', value: `<@${sanction.revokedBy}> (ID ${sanction.revokedBy})`, inline: true });
+    if (sanction.revocationCascadeFrom) fields.push({ name: 'Retrait déclencheur', value: tierNames[sanction.revocationCascadeFrom] || sanction.revocationCascadeFrom, inline: true });
+  }
+  if (sanction.mentionRoleIds?.length) fields.push({ name: 'Rôles mentionnés à l’application', value: sanction.mentionRoleIds.map(id => `<@&${id}>`).join(' '), inline: false });
+  return new EmbedBuilder().setColor(active ? 0xe74c3c : 0x95a5a6)
+    .setTitle(`Détails — ${tierNames[sanction.type] || 'Sanction'}`)
+    .addFields(fields).setFooter({ text: `Sanction ${sanction.id}` }).setTimestamp(sanction.issuedAt);
+}
 function reasonEditComponents(w) {
   const userSelect = new UserSelectMenuBuilder().setCustomId('sanction:target').setPlaceholder('1. Choisir la personne').setMinValues(1).setMaxValues(1);
   if (w.targetUserId) userSelect.setDefaultUsers(w.targetUserId);
@@ -513,6 +576,14 @@ async function openRevokeWizard(interaction) {
   wizardByMessage.set(message.id, w);
   const timer = setTimeout(() => wizardByMessage.delete(message.id), 15 * 60_000); timer.unref?.();
 }
+async function openSanctionHistoryWizard(interaction) {
+  const w = { kind: 'history', ownerId: interaction.user.id, guildId, targetUserId: null, activeSanctions: [], revokedSanctions: [], targetSelectionRevision: 0 };
+  const response = await interaction.reply({ content: 'Choisis une personne pour consulter ses sanctions actives et celles retirées manuellement. Les sanctions expirées ont été supprimées de la base et ne figurent plus ici. Utilise les menus séparés et les boutons de page pour parcourir l’historique.', components: sanctionHistoryComponents(w), ephemeral: true, withResponse: true, allowedMentions: { parse: [] } });
+  const message = response.resource?.message;
+  if (!message) throw new Error('Impossible de récupérer la réponse éphémère de consultation des sanctions.');
+  wizardByMessage.set(message.id, w);
+  const timer = setTimeout(() => wizardByMessage.delete(message.id), 15 * 60_000); timer.unref?.();
+}
 async function openReasonEditWizard(interaction) {
   const w = { kind: 'reason-edit', ownerId: interaction.user.id, guildId, targetUserId: null, sanctions: [], sanctionId: null, targetSelectionRevision: 0 };
   const response = await interaction.reply({ content: '**Modifier le motif d’une sanction**\nChoisis la personne concernée, puis sélectionne une de ses sanctions actives.', components: reasonEditComponents(w), ephemeral: true, withResponse: true, allowedMentions: { parse: [] } });
@@ -545,6 +616,12 @@ async function handleSanctionInteraction(interaction) {
     }
     await openRevokeWizard(interaction); return true;
   }
+  if (interaction.isButton() && interaction.customId === 'sanction:view') {
+    if (interaction.guildId !== guildId || interaction.channelId !== config.sanctionPanelChannelId) {
+      await interaction.reply({ content: 'Utilise le panneau du salon de sanctions configuré.', ephemeral: true }); return true;
+    }
+    await openSanctionHistoryWizard(interaction); return true;
+  }
   if (interaction.isButton() && interaction.customId === 'sanction:edit-reason') {
     if (interaction.guildId !== guildId || interaction.channelId !== config.sanctionPanelChannelId) {
       await interaction.reply({ content: 'Utilise le panneau du salon de sanctions configuré.', ephemeral: true }); return true;
@@ -559,8 +636,19 @@ async function handleSanctionInteraction(interaction) {
     if (state.sanctions.some(s => s.userId === targetId && s.status === 'active' && s.expiresAt <= Date.now())) await reconcileSanctions();
     const member = await interaction.guild.members.fetch({ user: targetId, force: true }).catch(() => null);
     if (revision !== w.targetSelectionRevision) return true;
-    if (!member) { await interaction.editReply({ content: 'Cette personne n’est plus membre du serveur.', components: w.kind === 'revoke' ? revokeWizardComponents(w) : wizardComponents(w) }); return true; }
+    if (!member) {
+      const components = w.kind === 'revoke' ? revokeWizardComponents(w) : w.kind === 'reason-edit' ? reasonEditComponents(w) : w.kind === 'history' ? sanctionHistoryComponents(w) : wizardComponents(w);
+      await interaction.editReply({ content: 'Cette personne n’est plus membre du serveur.', components }); return true;
+    }
     w.targetUserId = member.id;
+    if (w.kind === 'history') {
+      w.activeSanctions = sanctionsByStatusForUser(member.id, 'active');
+      w.revokedSanctions = sanctionsByStatusForUser(member.id, 'revoked');
+      w.activePage = 0; w.revokedPage = 0; w.selectedActiveId = null; w.selectedRevokedId = null;
+      const note = `**<@${member.id}>** — actives : ${w.activeSanctions.length} ; retirées manuellement : ${w.revokedSanctions.length}. Les sanctions expirées ne sont pas conservées en base.`;
+      await interaction.editReply({ content: note, embeds: [], components: sanctionHistoryComponents(w), allowedMentions: { parse: [] } });
+      return true;
+    }
     if (w.kind === 'reason-edit') {
       w.sanctions = activeSanctionsForUser(member.id);
       if (!w.sanctions.some(s => s.id === w.sanctionId)) w.sanctionId = null;
@@ -588,6 +676,42 @@ async function handleSanctionInteraction(interaction) {
       else w.notice = 'Aucune nouvelle sanction n’est disponible pour cette personne.';
     }
     await refreshWizard(interaction, w); return true;
+  }
+  if (interaction.isStringSelectMenu() && ['sanction:history-active', 'sanction:history-revoked'].includes(interaction.customId)) {
+    const w = workflowFrom(interaction);
+    if (!w || w.kind !== 'history' || !w.targetUserId) { await interaction.reply({ content: 'Cette consultation a expiré ou ne t’appartient pas.', ephemeral: true }); return true; }
+    const category = interaction.customId.endsWith('active') ? 'active' : 'revoked';
+    if (interaction.values[0] === 'none') {
+      await interaction.update({ content: `Aucune sanction ${category === 'active' ? 'active' : 'retirée manuellement'} enregistrée pour cette personne.`, embeds: [], components: sanctionHistoryComponents(w), allowedMentions: { parse: [] } });
+      return true;
+    }
+    const sanction = sanctionsByStatusForUser(w.targetUserId, category).find(s => s.id === interaction.values[0]);
+    if (!sanction) {
+      w.activeSanctions = sanctionsByStatusForUser(w.targetUserId, 'active');
+      w.revokedSanctions = sanctionsByStatusForUser(w.targetUserId, 'revoked');
+      await interaction.update({ content: 'Cette sanction n’est plus disponible dans cette catégorie. Les sélecteurs ont été actualisés.', embeds: [], components: sanctionHistoryComponents(w), allowedMentions: { parse: [] } });
+      return true;
+    }
+    if (category === 'active') w.selectedActiveId = sanction.id;
+    else w.selectedRevokedId = sanction.id;
+    const activeCount = sanctionsByStatusForUser(w.targetUserId, 'active').length;
+    const revokedCount = sanctionsByStatusForUser(w.targetUserId, 'revoked').length;
+    await interaction.update({ content: `Sanctions de <@${w.targetUserId}> — actives : **${activeCount}** ; retirées manuellement : **${revokedCount}**.`, embeds: [sanctionHistoryDetailEmbed(sanction)], components: sanctionHistoryComponents(w), allowedMentions: { parse: [] } });
+    return true;
+  }
+  if (interaction.isButton() && interaction.customId.startsWith('sanction:history-page:')) {
+    const w = workflowFrom(interaction);
+    if (!w || w.kind !== 'history' || !w.targetUserId) { await interaction.reply({ content: 'Cette consultation a expiré ou ne t’appartient pas.', ephemeral: true }); return true; }
+    const [, , category, direction] = interaction.customId.split(':');
+    if (!['active', 'revoked'].includes(category) || !['prev', 'next'].includes(direction)) return true;
+    const sanctions = sanctionsByStatusForUser(w.targetUserId, category);
+    const pageKey = category === 'active' ? 'activePage' : 'revokedPage';
+    const selectionKey = category === 'active' ? 'selectedActiveId' : 'selectedRevokedId';
+    const pageCount = Math.max(1, Math.ceil(sanctions.length / 25));
+    w[pageKey] = Math.max(0, Math.min(pageCount - 1, (w[pageKey] || 0) + (direction === 'next' ? 1 : -1)));
+    w[selectionKey] = null;
+    await interaction.update({ content: `Sanctions de <@${w.targetUserId}> — page mise à jour${sanctions.length > 25 ? ` (${pageCount} pages dans cette catégorie)` : ''}.`, embeds: [], components: sanctionHistoryComponents(w), allowedMentions: { parse: [] } });
+    return true;
   }
   if (interaction.isStringSelectMenu() && interaction.customId === 'sanction:reason-edit-select') {
     const w = workflowFrom(interaction);
