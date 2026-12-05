@@ -18,6 +18,7 @@ if (Boolean(config.salon_ping) !== Boolean(config.role_ping)) throw new Error('R
 for (const field of ['salon_ping', 'role_ping']) {
   if (config[field] && !/^\d{17,20}$/.test(config[field])) throw new Error(`ID invalide pour ${field} dans config.json`);
 }
+if (config.watchedRoleId && !/^\d{17,20}$/.test(config.watchedRoleId)) throw new Error('ID invalide pour watchedRoleId dans config.json');
 for (const key of ['warn1', 'warn2', 'suspension3Days']) {
   if (!/^\d{17,20}$/.test(config.sanctionRoles?.[key] || '')) throw new Error(`Renseignez sanctionRoles.${key} dans config.json`);
 }
@@ -28,6 +29,7 @@ for (const key of ['warn1', 'warn2', 'suspension3Days']) {
 }
 const guildId = config.guildId;
 const statePath = path.join(__dirname, 'absences.json');
+const roleWatchStatePath = path.join(__dirname, 'role-watch.json');
 const timezone = config.timezone || 'Europe/Paris';
 const dateFormatter = new Intl.DateTimeFormat('fr-FR', {
   timeZone: timezone, day: '2-digit', month: '2-digit', year: 'numeric',
@@ -35,16 +37,21 @@ const dateFormatter = new Intl.DateTimeFormat('fr-FR', {
 });
 const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
 const AUTO_ROLE_COMMAND_NAME = 'sanctions-auto-role';
+const WARN_CLEANUP_COMMAND_NAME = 'nettoyer-warns';
 const autoRoleCommand = new SlashCommandBuilder().setName(AUTO_ROLE_COMMAND_NAME)
   .setDescription('Activer ou désactiver la remise automatique des rôles de sanction')
   .addBooleanOption(option => option.setName('actif').setDescription('Activer la remise automatique').setRequired(true));
+const warnCleanupCommand = new SlashCommandBuilder().setName(WARN_CLEANUP_COMMAND_NAME)
+  .setDescription('Retirer les Warn aux personnes sans le rôle surveillé');
 
 async function ensureAutoRoleCommand() {
   const guild = await client.guilds.fetch(guildId);
   const commands = await guild.commands.fetch();
-  const existing = commands.find(command => command.name === AUTO_ROLE_COMMAND_NAME);
-  if (existing) await guild.commands.edit(existing.id, autoRoleCommand.toJSON());
-  else await guild.commands.create(autoRoleCommand.toJSON());
+  for (const commandData of [autoRoleCommand.toJSON(), warnCleanupCommand.toJSON()]) {
+    const existing = commands.find(command => command.name === commandData.name);
+    if (existing) await guild.commands.edit(existing.id, commandData);
+    else await guild.commands.create(commandData);
+  }
 }
 
 function emptyState() { return { boardMessageId: null, requestPanelMessageId: null, sanctionPanelMessageId: null, autoRestoreSanctionRoles: true, absences: [], sanctions: [] }; }
@@ -92,6 +99,41 @@ function saveState() {
     fs.fsyncSync(fd);
     fs.closeSync(fd); fd = undefined;
     fs.renameSync(tmp, statePath);
+  } catch (error) {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(tmp); } catch {}
+    throw error;
+  }
+}
+function emptyRoleWatchState() { return { watchedRoleId: null, snapshotUserIds: null, pendingRemovalUserIds: [] }; }
+function loadRoleWatchState() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(roleWatchStatePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.pendingRemovalUserIds) ||
+        (parsed.snapshotUserIds !== null && !Array.isArray(parsed.snapshotUserIds))) throw new Error('format invalide');
+    return {
+      watchedRoleId: isSnowflake(parsed.watchedRoleId) ? parsed.watchedRoleId : null,
+      snapshotUserIds: Array.isArray(parsed.snapshotUserIds) ? [...new Set(parsed.snapshotUserIds.filter(isSnowflake))] : null,
+      pendingRemovalUserIds: [...new Set(parsed.pendingRemovalUserIds.filter(isSnowflake))]
+    };
+  } catch (error) {
+    if (error.code === 'ENOENT') return emptyRoleWatchState();
+    const backupPath = `${roleWatchStatePath}.corrupt-${Date.now()}`;
+    try { fs.renameSync(roleWatchStatePath, backupPath); } catch {}
+    console.error(`Le fichier de suivi du rôle est illisible; copie de secours: ${backupPath}`, error.message);
+    return emptyRoleWatchState();
+  }
+}
+let roleWatchState = loadRoleWatchState();
+function saveRoleWatchState() {
+  const tmp = `${roleWatchStatePath}.tmp`;
+  let fd;
+  try {
+    fd = fs.openSync(tmp, 'w', 0o600);
+    fs.writeFileSync(fd, `${JSON.stringify(roleWatchState, null, 2)}\n`);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd); fd = undefined;
+    fs.renameSync(tmp, roleWatchStatePath);
   } catch (error) {
     if (fd !== undefined) try { fs.closeSync(fd); } catch {}
     try { fs.unlinkSync(tmp); } catch {}
@@ -693,6 +735,7 @@ async function revokeSanction(interaction, member, type) {
         if (sanction.type === 'suspension3Days') {
           sanction.permissionNoticePending = config.salon_ping && config.role_ping && sanction.roleApplied ? 'restore' : null;
           sanction.permissionNoticeRolesSynced = false;
+          sanction.watchedRoleRestorePending = Boolean(config.watchedRoleId && sanction.watchedRoleWasPresent);
         }
         sanction.status = 'revoked';
         sanction.revokedBy = interaction.user.id;
@@ -706,6 +749,7 @@ async function revokeSanction(interaction, member, type) {
         if (previousType === 'suspension3Days') {
           sanction.permissionNoticePending = config.salon_ping && config.role_ping && sanction.roleApplied ? 'restore' : null;
           sanction.permissionNoticeRolesSynced = false;
+          sanction.watchedRoleRestorePending = Boolean(config.watchedRoleId && sanction.watchedRoleWasPresent);
         }
         sanction.type = rankTypes[sanctionRanks[previousType] - 2];
         sanction.typeBeforePromotion = previousType;
@@ -760,6 +804,8 @@ async function applySanction(interaction, w, reason) {
     targetUsername: member.user.username, targetDisplayName: member.displayName,
     mentionRoleIds: w.mentionRoleIds.slice(0, 5), issuedAt: Date.now(), expiresAt, status: 'active',
     parentWarn1Id, roleApplied: false, createdLogPending: true, expiryLogPending: false,
+    watchedRoleWasPresent: w.type === 'suspension3Days' && Boolean(config.watchedRoleId && member.roles.cache.has(config.watchedRoleId)),
+    watchedRoleRemoved: false, watchedRoleRestorePending: false,
     permissionNoticePending: w.type === 'suspension3Days' && config.salon_ping && config.role_ping ? 'remove' : null
   };
   state.sanctions.push(sanction);
@@ -772,6 +818,12 @@ async function applySanction(interaction, w, reason) {
     return interaction.editReply('La sanction est sauvegardée et le bot réessaiera automatiquement d’attribuer le rôle. Vérifie aussi sa permission Gérer les rôles et la hiérarchie des rôles.');
   }
   sanction.roleApplied = true;
+  if (w.type === 'suspension3Days' && config.watchedRoleId && sanction.watchedRoleWasPresent) {
+    try {
+      if (member.roles.cache.has(config.watchedRoleId)) await member.roles.remove(config.watchedRoleId, 'Retrait du rôle surveillé pendant une mise à pied de trois jours');
+      sanction.watchedRoleRemoved = true;
+    } catch (error) { console.error('Mise à pied appliquée, mais le rôle surveillé n’a pas pu être retiré immédiatement; nouvelle tentative automatique prévue:', error.message); }
+  }
   try { saveState(); } catch (error) { console.error('Le rôle a été appliqué mais son état n’a pas pu être réécrit; il sera vérifié au prochain cycle.', error); }
   await flushSanctionLogs();
   return interaction.editReply(`${tierNames[w.type]} appliqué à <@${member.id}> jusqu’au ${displayDate(expiresAt)}.`);
@@ -837,7 +889,7 @@ async function flushSanctionLogs() {
     }
   }
   const before = state.sanctions.length;
-  state.sanctions = state.sanctions.filter(s => !(['expired', 'cleared'].includes(s.status) && !s.expiryLogPending && !s.permissionNoticePending));
+  state.sanctions = state.sanctions.filter(s => !(['expired', 'cleared'].includes(s.status) && !s.expiryLogPending && !s.permissionNoticePending && !s.watchedRoleRestorePending));
   if (state.sanctions.length !== before) saveState();
   } finally { sanctionLogFlushRunning = false; }
 }
@@ -867,6 +919,7 @@ async function reconcileSanctionsPass() {
         for (const suspension of pending) {
           suspension.permissionNoticePending = config.salon_ping && config.role_ping && suspension.roleApplied ? 'restore' : null;
           suspension.permissionNoticeRolesSynced = false;
+          suspension.watchedRoleRestorePending = Boolean(config.watchedRoleId && suspension.watchedRoleWasPresent);
           suspension.status = 'expired'; suspension.expiryLogPending = true; suspension.expiryRolesSynced = false;
           if (!suspension.roleApplied) suspension.createdLogPending = false;
         }
@@ -900,7 +953,7 @@ async function reconcileSanctionsPass() {
     }
   }
   if (changed) saveState();
-  const affectedUsers = [...new Set(state.sanctions.filter(s => s.status === 'active' || (s.expiryLogPending && !s.expiryRolesSynced) || (s.revocationLogPending && !s.removalRolesSynced)).map(s => s.userId))];
+  const affectedUsers = [...new Set(state.sanctions.filter(s => s.status === 'active' || (s.expiryLogPending && !s.expiryRolesSynced) || (s.revocationLogPending && !s.removalRolesSynced) || s.watchedRoleRestorePending).map(s => s.userId))];
   for (const userId of affectedUsers) {
     const member = await client.guilds.cache.get(guildId)?.members.fetch({ user: userId, force: true }).catch(() => null);
     if (!member) {
@@ -947,11 +1000,107 @@ async function reconcileSanctionsPass() {
     }
     for (const sanction of active) {
       if (!sanction.roleApplied && member.roles.cache.has(tierRoleId(sanction.type))) { sanction.roleApplied = true; changed = true; }
+      if (sanction.type === 'suspension3Days' && config.watchedRoleId) {
+        if (sanction.watchedRoleWasPresent === undefined) { sanction.watchedRoleWasPresent = member.roles.cache.has(config.watchedRoleId); changed = true; }
+        if (sanction.watchedRoleWasPresent && !sanction.watchedRoleRemoved) {
+          try {
+            if (member.roles.cache.has(config.watchedRoleId)) await member.roles.remove(config.watchedRoleId, 'Retrait du rôle surveillé pendant une mise à pied de trois jours');
+            sanction.watchedRoleRemoved = true; changed = true;
+          } catch (error) { console.error(`Retrait du rôle surveillé impossible pendant la mise à pied de ${userId}:`, error.message); }
+        }
+      }
+    }
+    const activeSuspensionStillRunning = state.sanctions.some(s => s.userId === userId && s.type === 'suspension3Days' && s.status === 'active' && s.expiresAt > Date.now());
+    if (!activeSuspensionStillRunning) {
+      for (const sanction of state.sanctions.filter(s => s.userId === userId && s.watchedRoleRestorePending)) {
+        try {
+          if (config.watchedRoleId && !member.roles.cache.has(config.watchedRoleId)) {
+            await member.roles.add(config.watchedRoleId, 'Rétablissement du rôle surveillé après une mise à pied');
+          }
+          sanction.watchedRoleRestorePending = false; changed = true;
+        } catch (error) { console.error(`Rétablissement du rôle surveillé impossible pour ${userId}:`, error.message); }
+      }
     }
   }
   if (changed) saveState();
   await flushSanctionLogs();
 }
+let roleWatchCheckRunning = false;
+async function checkWatchedRoleMembership(fetchMembers = false) {
+  if (!config.watchedRoleId || roleWatchCheckRunning) return;
+  roleWatchCheckRunning = true;
+  try {
+    const guild = client.guilds.cache.get(guildId) || await client.guilds.fetch(guildId);
+    if (fetchMembers) await guild.members.fetch();
+    const role = guild.roles.cache.get(config.watchedRoleId) || await guild.roles.fetch(config.watchedRoleId).catch(() => null);
+    if (!role) throw new Error(`Le rôle surveillé ${config.watchedRoleId} est introuvable.`);
+    const currentUserIds = [...role.members.keys()];
+    const currentSet = new Set(currentUserIds);
+    if (roleWatchState.watchedRoleId !== config.watchedRoleId || roleWatchState.snapshotUserIds === null) {
+      if (roleWatchState.watchedRoleId !== config.watchedRoleId) roleWatchState.pendingRemovalUserIds = [];
+      roleWatchState.watchedRoleId = config.watchedRoleId;
+      roleWatchState.snapshotUserIds = currentUserIds;
+      saveRoleWatchState();
+      console.log(`Suivi du rôle ${config.watchedRoleId} initialisé (${currentUserIds.length} membre(s)).`);
+      return;
+    }
+    const previousSet = new Set(roleWatchState.snapshotUserIds);
+    roleWatchState.pendingRemovalUserIds = [...new Set([
+      ...roleWatchState.pendingRemovalUserIds,
+      ...[...previousSet].filter(userId => !currentSet.has(userId))
+    ])];
+    roleWatchState.snapshotUserIds = currentUserIds;
+    saveRoleWatchState();
+
+    const guildMemberIds = new Set(guild.members.cache.keys());
+    for (const userId of [...roleWatchState.pendingRemovalUserIds]) {
+      if (currentSet.has(userId)) {
+        roleWatchState.pendingRemovalUserIds = roleWatchState.pendingRemovalUserIds.filter(id => id !== userId);
+        saveRoleWatchState();
+        continue;
+      }
+      const activeSuspension = state.sanctions.some(s => s.userId === userId && s.type === 'suspension3Days' && s.status === 'active' && s.expiresAt > Date.now());
+      const restoringSuspensionRole = state.sanctions.some(s => s.userId === userId && s.watchedRoleRestorePending);
+      if (activeSuspension || restoringSuspensionRole) continue;
+      let member = null;
+      if (guildMemberIds.has(userId)) member = guild.members.cache.get(userId);
+      else {
+        try { member = await guild.members.fetch({ user: userId, force: true }); }
+        catch (error) {
+          if (error.code !== 10007) { console.error(`Récupération du membre ${userId} pour le nettoyage des Warn impossible:`, error.message); continue; }
+        }
+      }
+      try {
+        if (member) {
+          const warningRoleIds = ['warn1', 'warn2'].map(tierRoleId).filter(id => member.roles.cache.has(id));
+          if (warningRoleIds.length) await member.roles.remove(warningRoleIds, 'Retrait des avertissements après perte du rôle surveillé');
+        }
+        const previousSanctions = state.sanctions;
+        const remainingSanctions = previousSanctions.filter(s => !(s.userId === userId && ['warn1', 'warn2'].includes(s.type)));
+        if (remainingSanctions.length !== previousSanctions.length) {
+          state.sanctions = remainingSanctions;
+          try { saveState(); }
+          catch (error) { state.sanctions = previousSanctions; throw error; }
+        }
+        roleWatchState.pendingRemovalUserIds = roleWatchState.pendingRemovalUserIds.filter(id => id !== userId);
+        saveRoleWatchState();
+        console.log(`Warn et rôles Warn 1/2 supprimés pour ${userId} après perte du rôle surveillé.`);
+      } catch (error) { console.error(`Nettoyage des Warn pour ${userId} impossible (nouvel essai à la prochaine minute):`, error.message); }
+    }
+  } catch (error) { console.error('Vérification du rôle surveillé impossible:', error.message); }
+  finally { roleWatchCheckRunning = false; }
+}
+let roleWatchEventTimer = null;
+client.on('guildMemberUpdate', (oldMember, newMember) => {
+  if (!config.watchedRoleId || newMember.guild.id !== guildId ||
+      oldMember.roles.cache.has(config.watchedRoleId) === newMember.roles.cache.has(config.watchedRoleId)) return;
+  if (roleWatchEventTimer) clearTimeout(roleWatchEventTimer);
+  roleWatchEventTimer = setTimeout(() => {
+    roleWatchEventTimer = null;
+    void checkWatchedRoleMembership();
+  }, 500);
+  roleWatchEventTimer.unref?.();
+});
 async function ensureSanctionPanel() {
   try { await ensureMessage(config.sanctionPanelChannelId, 'sanctionPanelMessageId', { embeds: [sanctionPanelEmbed()], components: [sanctionPanelRow()] }); }
   catch (error) { console.error('Panneau des sanctions impossible :', error.message); }
@@ -990,6 +1139,61 @@ async function leaveUnauthorizedGuild(guild) {
   finally { unauthorizedGuildLeavesInFlight.delete(guild.id); }
 }
 client.on('guildCreate', guild => { void leaveUnauthorizedGuild(guild); });
+async function handleWarnCleanupCommand(interaction) {
+  if (!interaction.isChatInputCommand() || interaction.commandName !== WARN_CLEANUP_COMMAND_NAME) return false;
+  if (interaction.guildId !== guildId) {
+    await interaction.reply({ content: 'Cette commande est disponible uniquement sur le serveur configuré.', ephemeral: true }); return true;
+  }
+  if (interaction.user.id !== '1239641924407660604') {
+    await interaction.reply({ content: 'Tu n’es pas autorisé à lancer ce nettoyage.', ephemeral: true }); return true;
+  }
+  if (!config.watchedRoleId) {
+    await interaction.reply({ content: 'Configure d’abord `watchedRoleId` dans `config.json`.', ephemeral: true }); return true;
+  }
+  await interaction.deferReply({ ephemeral: true });
+  try {
+    const guild = await client.guilds.fetch(guildId);
+    const watchedRole = await guild.roles.fetch(config.watchedRoleId).catch(() => null);
+    if (!watchedRole) { await interaction.editReply('Le rôle indiqué par `watchedRoleId` est introuvable. Aucun nettoyage effectué.'); return true; }
+    const [warnRoles, suspensionRole] = await Promise.all([
+      Promise.all(['warn1', 'warn2'].map(type => guild.roles.fetch(tierRoleId(type)).catch(() => null))),
+      guild.roles.fetch(tierRoleId('suspension3Days')).catch(() => null)
+    ]);
+    if (warnRoles.some(role => !role) || !suspensionRole) { await interaction.editReply('Un rôle Warn 1, Warn 2 ou mise à pied est introuvable. Aucun nettoyage effectué.'); return true; }
+    const candidates = new Set();
+    for (const role of warnRoles) for (const [userId] of role.members) candidates.add(userId);
+    for (const sanction of state.sanctions) if (['warn1', 'warn2'].includes(sanction.type)) candidates.add(sanction.userId);
+
+    let cleaned = 0, skippedSuspension = 0, skippedWatchedRole = 0, failed = 0;
+    const previousSanctions = state.sanctions;
+    const sanctionsToRemove = new Set();
+    for (const userId of candidates) {
+      const member = guild.members.cache.get(userId);
+      if (watchedRole.members.has(userId) || member?.roles.cache.has(config.watchedRoleId)) { skippedWatchedRole++; continue; }
+      const hasSuspension = state.sanctions.some(s => s.userId === userId && s.type === 'suspension3Days' && s.status === 'active' && s.expiresAt > Date.now()) ||
+        suspensionRole.members.has(userId) || Boolean(member?.roles.cache.has(tierRoleId('suspension3Days')));
+      if (hasSuspension) { skippedSuspension++; continue; }
+      try {
+        if (member) {
+          const warningRoleIds = ['warn1', 'warn2'].map(tierRoleId).filter(roleId => member.roles.cache.has(roleId));
+          if (warningRoleIds.length) await member.roles.remove(warningRoleIds, 'Nettoyage manuel des Warn : membre sans watchedRoleId');
+        }
+        for (const sanction of state.sanctions) if (sanction.userId === userId && ['warn1', 'warn2'].includes(sanction.type)) sanctionsToRemove.add(sanction.id);
+        cleaned++;
+      } catch (error) { failed++; console.error(`Nettoyage manuel des Warn pour ${userId} impossible:`, error.message); }
+    }
+    if (sanctionsToRemove.size) {
+      state.sanctions = state.sanctions.filter(s => !sanctionsToRemove.has(s.id));
+      try { saveState(); }
+      catch (error) { state.sanctions = previousSanctions; throw error; }
+    }
+    await interaction.editReply(`Nettoyage terminé. Membres nettoyés : **${cleaned}** ; protégés par une mise à pied active : **${skippedSuspension}** ; déjà détenteurs de watchedRoleId : **${skippedWatchedRole}** ; erreurs : **${failed}**.`);
+  } catch (error) {
+    console.error('Commande de nettoyage des Warn échouée :', error);
+    await interaction.editReply('Le nettoyage a échoué. Vérifie les permissions et la configuration du bot ; les modifications enregistrées ont été annulées si la sauvegarde a échoué.');
+  }
+  return true;
+}
 async function handleAutoRoleCommand(interaction) {
   if (!interaction.isChatInputCommand() || interaction.commandName !== AUTO_ROLE_COMMAND_NAME) return false;
   if (interaction.user.id !== '1239641924407660604') {
@@ -1033,7 +1237,12 @@ client.once('ready', async () => {
   await restorePendingReviews();
   await ensureSanctionPanel();
   await reconcileSanctions().catch(error => console.error('Réconciliation initiale des sanctions impossible :', error));
+  if (config.watchedRoleId) await checkWatchedRoleMembership(true);
   setInterval(refreshBoard, 60_000);
+  if (config.watchedRoleId) {
+    const roleWatchTimer = setInterval(() => { void checkWatchedRoleMembership(); }, 60_000);
+    roleWatchTimer.unref?.();
+  }
   const panelTimer = setInterval(() => { checkRequestPanel(); checkSanctionPanel(); }, 60_000);
   panelTimer.unref?.();
   const sanctionTimer = setInterval(() => reconcileSanctions().catch(error => console.error('Réconciliation des sanctions impossible :', error)), 30_000);
@@ -1041,6 +1250,7 @@ client.once('ready', async () => {
 });
 client.on('interactionCreate', async interaction => {
   try {
+    if (await handleWarnCleanupCommand(interaction)) return;
     if (await handleAutoRoleCommand(interaction)) return;
     if (await handleSanctionInteraction(interaction)) return;
     if (interaction.guildId !== guildId) return;
