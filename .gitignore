@@ -4,3 +4,4 @@ absences.json*
 .env
 *.log
 google_drive/
+role-watch.json*

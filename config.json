@@ -16,5 +16,6 @@
     "warn2": 7,
     "suspension3Days": 3
   },
-  "timezone": "Europe/Paris"
+  "timezone": "Europe/Paris",
+  "watchedRoleId": ""
 }
